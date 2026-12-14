@@ -1,0 +1,1152 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Streamer Control — Multi-Platform Live Controls</title>
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="brand">Streamer<span>Control</span></div>
+      <nav class="platform-nav">
+        <h3 class="nav-title">Platform</h3>
+        <button class="nav-item active" data-platform="simulator">▪ Simulator</button>
+        <button class="nav-item" data-platform="obs">⬢ OBS Studio</button>
+        <button class="nav-item" data-platform="twitch">⬣ Twitch</button>
+        <button class="nav-item" data-platform="youtube">▶ YouTube</button>
+      </nav>
+      <div class="conn-card">
+        <div class="status-row"><span class="status-dot" id="status-dot"></span><span class="status-text" id="status-text">Disconnected</span></div>
+        <button id="connect-btn" class="btn-primary full">Connect</button>
+      </div>
+      <div class="card">
+        <h3>Connection settings</h3>
+        <div class="field"><label>OBS WebSocket URL</label><input id="obs-url" value="ws://localhost:4455"></div>
+        <div class="field"><label>OBS WebSocket password</label><input id="obs-pw" type="password"></div>
+        <div class="field"><label>Twitch Client ID</label><input id="twitch-client-id" placeholder="from dev.twitch.tv"></div>
+        <div class="field"><label>Twitch access token</label><input id="twitch-token" type="password" placeholder="OAuth token with user:edit:broadcast"></div>
+        <div class="field"><label>YouTube access token</label><input id="youtube-token" type="password" placeholder="OAuth token with youtube.force-ssl"></div>
+      </div>
+      <div class="hint">Tip: choose Simulator to preview the UI without any backend or credentials.</div>
+    </aside>
+    <main class="main">
+      <header class="toolbar"><h1 id="page-title">Stream Controls</h1>
+        <div class="toolbar-right"><button id="refresh-btn" class="btn small">↻ Refresh</button><button id="sim-mode-btn" class="btn toggle small">Sim: Off</button></div>
+      </header>
+      <section class="grid">
+        <article class="card wide" id="scene-section"><header class="card-header"><h2>🎬 Scene Items</h2><div class="card-actions"><select id="scene-select"></select><button id="refresh-scenes" class="btn small" title="Refresh scenes/items">↻</button></div></header><div class="scene-list" id="scene-list"></div><div id="scene-empty" class="empty">Select a scene to see its items.</div></article>
+        <article class="card" id="audio-section"><header class="card-header"><h2>🔊 Audio Mixer</h2></header><div class="audio-grid" id="audio-grid"></div></article>
+        <article class="card" id="stream-section"><header class="card-header"><h2>📝 Title &amp; Category</h2></header><div class="stream-form" id="stream-form"><div class="field"><label>Stream title</label><input id="stream-title" placeholder="e.g. Evening chill &amp; speedrunning"></div><div class="field"><label>Category / game</label><div class="input-group"><input id="stream-category" placeholder="Search a game or category…"><button id="search-cats" class="btn small">Search</button></div><div id="category-results" class="chip-list"></div></div><div class="field"><label>Sub category</label><input id="stream-subcategory" placeholder="e.g. Speedrun · Casual · Tutorial · Ranked"><small style="color:var(--text-muted); font-size:11px;">Free-form sub-category tag shown on your control panel.</small></div><button id="update-stream" class="btn-primary full">Update stream info</button></div><div id="stream-info-status" class="status-note"></div></article>
+      </section>
+      <div id="toast-container"></div>
+    </main>
+  </div>
+<script type="module">/**
+ * Streamer Control — Multi-platform live streaming controls
+ * Single-file, dependency-free bundle. Works from file:// or over HTTP.
+ * Platforms: built-in Simulator (offline preview), OBS Studio (obs-websocket),
+ * Twitch (Helix API), YouTube (Data API v3).
+ */
+
+/* ============================ UI helpers ============================ */
+const UI = {
+  toastContainer: null,
+  init() { this.toastContainer = document.getElementById('toast-container'); },
+  toast(message, { type = 'info', duration = 4000 } = {}) {
+    if (!this.toastContainer) this.init();
+    const el = document.createElement('div');
+    el.className = `toast ${type === 'err' ? 'err' : type === 'ok' ? 'ok' : ''}`;
+    el.textContent = message;
+    this.toastContainer.appendChild(el);
+    setTimeout(() => {
+      el.style.opacity = '0';
+      setTimeout(() => el.remove(), 300);
+    }, duration);
+    return el;
+  },
+  ok(m) { return this.toast(m, { type: 'ok', duration: 3000 }); },
+  err(m) { return this.toast(m, { type: 'err', duration: 6000 }); },
+  $(sel, root = document) { return root.querySelector(sel); },
+  $$(sel, root = document) { return Array.from(root.querySelectorAll(sel)); },
+  escapeHtml(text) {
+    const div = document.createElement('div');
+    div.textContent = text;
+    return div.innerHTML;
+  },
+};
+const volumeToPercent = (volume) => Math.round((volume ?? 0) * 100);
+const percentToVolume = (pct) => Math.max(0, Math.min(2, pct / 100));
+const volumeToDb = (volume) => {
+  const v = volume ?? 0;
+  if (v <= 0) return '-inf dB';
+  return `${(20 * Math.log10(v)).toFixed(1)} dB`;
+};
+const ICON_BY_KIND = {
+  image: '🖼️', browser: '🌐', video_capture_device: '📹',
+  window_capture: '🎮', display_capture: '🖥️', color_source: '🎨',
+  text_gdiplus: '🔤', wasapi_input_capture: '🎤', wasapi_output_capture: '🔊',
+  pulse_input_capture: '🎤', pulse_output_capture: '🔊',
+  alsa_input_capture: '🎤', alsa_output_capture: '🔊',
+  coreaudio_input_capture: '🎤', coreaudio_output_capture: '🔊',
+};
+const sceneItemIcon = (kind) => ICON_BY_KIND[kind] || '📎';
+
+/* ============================ Core ============================ */
+const EventBus = () => {
+  const listeners = new Map();
+  return {
+    on(event, cb) {
+      if (!listeners.has(event)) listeners.set(event, new Set());
+      listeners.get(event).add(cb);
+      return () => this.off(event, cb);
+    },
+    off(event, cb) {
+      const set = listeners.get(event);
+      if (set) { set.delete(cb); if (set.size === 0) listeners.delete(event); }
+    },
+    emit(event, ...args) {
+      const set = listeners.get(event);
+      if (!set) return;
+      set.forEach((cb) => { try { cb(...args); } catch (e) { console.error(`EventBus error on ${event}:`, e); } });
+    },
+  };
+};
+
+class Store {
+  constructor(initial = {}) {
+    this.state = { ...initial };
+    this.listeners = [];
+  }
+  get(key) { return key === undefined ? this.state : this.state[key]; }
+  set(partial) {
+    this.state = { ...this.state, ...partial };
+    this.listeners.forEach((cb) => { try { cb(this.state); } catch (e) { console.error('Store listener error:', e); } });
+    return this.state;
+  }
+  subscribe(cb) {
+    this.listeners.push(cb);
+    return () => { this.listeners = this.listeners.filter((l) => l !== cb); };
+  }
+}
+
+class PlatformAdapter {
+  constructor(id, name, caps = {}) {
+    this.id = id;
+    this.name = name;
+    this.connected = false;
+    this.error = null;
+    this.supportsSceneItems = !!caps.sceneItems;
+    this.supportsAudio = !!caps.audio;
+    this.supportsStreamInfo = !!caps.streamInfo;
+  }
+  async connect() { throw new Error('connect() not implemented'); }
+  async disconnect() { this.connected = false; this.error = null; }
+  async getScenes() { throw new Error('not implemented'); }
+  async getSceneItems() { throw new Error('not implemented'); }
+  async setSceneItemEnabled() { throw new Error('not implemented'); }
+  async setSceneItemLocked() { throw new Error('not implemented'); }
+  async setSceneItemTransform() { throw new Error('not implemented'); }
+  async getAudioSources() { throw new Error('not implemented'); }
+  async setVolume() { throw new Error('not implemented'); }
+  async setMute() { throw new Error('not implemented'); }
+  async setMonitor() { throw new Error('not implemented'); }
+  startMetering() {}
+  stopMetering() {}
+  async getStreamInfo() { throw new Error('not implemented'); }
+  async updateStreamInfo() { throw new Error('not implemented'); }
+}
+const Adapters = new Map();
+const registerAdapter = (adapter) => Adapters.set(adapter.id, adapter);
+const getAdapter = (id) => Adapters.get(id);
+
+/* ============================ obs-websocket client (native, no external lib) ============================ */
+// Minimal obs-websocket (protocol 5) client over a native WebSocket.
+// Compatible with OBS Studio 27 (plugin 4) and 28+ (plugin 5).
+class ObsWsClient {
+  constructor(url) {
+    this.url = url;
+    this.ws = null;
+    this.connected = false;
+    this.messageId = 0;
+    this.pending = new Map();
+    this.handlers = new Map();
+    this.queued = [];
+    this.password = '';
+  }
+  connect(password) {
+    this.password = password || '';
+    return new Promise((resolve, reject) => {
+      const ws = new WebSocket(this.url);
+      this.ws = ws;
+      ws.onopen = () => { /* wait for hello */ };
+      ws.onmessage = (event) => {
+        const msg = JSON.parse(event.data);
+        const { op, d } = msg;
+        if (op === 0) { // Hello
+          this._onHello(d);
+        } else if (op === 2) { // Identified
+          this.connected = true;
+          this.queued.forEach((q) => this._sendRaw(q));
+          this.queued = [];
+          resolve();
+        } else if (op === 7) { // Response
+          const { settle = {} } = this.pending.get(d.messageId) || {};
+          this.pending.delete(d.messageId);
+          if (d.requestStatus && d.requestStatus.code !== 100) {
+            settle.reject(new Error(`obs error ${d.requestStatus.code}: ${d.requestStatus.comment}`));
+          } else {
+            settle.resolve(d.responseData || {});
+          }
+        } else if (op === 5) { // Event
+          const hs = this.handlers.get(d.eventType);
+          if (hs) hs.forEach((cb) => { try { cb(d.eventData || {}); } catch (_) { /* ignore */ } });
+        }
+      };
+      ws.onerror = (err) => reject(err);
+      ws.onclose = () => { this.connected = false; };
+    });
+  }
+  _onHello(hello) {
+    const identify = { op: 1, d: { rpcVersion: 5 } };
+    if (hello.authenticationRequired && this.password) {
+      identify.d.authentication = { password: this._obsPassword(hello.salt) };
+    }
+    this._sendRaw(identify);
+  }
+  async _obsPassword(salt) {
+    const enc = new TextEncoder();
+    const hash = await crypto.subtle.digest('SHA-256', enc.encode(this.password + salt));
+    const bytes = Array.from(new Uint8Array(hash));
+    return btoa(bytes.map((b) => String.fromCharCode(b)).join(''));
+  }
+  _sendRaw(msg) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(msg));
+    else this.queued.push(msg);
+  }
+  call(requestType, data = {}) {
+    return new Promise((resolve, reject) => {
+      const id = ++this.messageId;
+      this.pending.set(id, { resolve, reject });
+      this._sendRaw({ op: 6, d: { requestType, messageId: id, requestData: data } });
+    });
+  }
+  on(event, cb) {
+    if (!this.handlers.has(event)) this.handlers.set(event, new Set());
+    this.handlers.get(event).add(cb);
+  }
+  disconnect() {
+    if (this.ws) { try { this.ws.close(); } catch (_) { /* ignore */ } this.ws = null; }
+    this.connected = false;
+    this.pending.forEach((p) => p.reject(new Error('connection closed')));
+    this.pending.clear();
+  }
+}
+
+/* ============================ Adapters ============================ */
+/**
+ * SimulatorAdapter — fully mock backend for offline preview/testing.
+ */
+const SIM_SCENES = ['Main Scene', 'Gaming Scene', 'Just Chatting', 'BRB Be Right Back'];
+const SIM_SOURCES_BY_SCENE = {
+  'Main Scene': [
+    { id: 1, sourceName: 'Webcam', kind: 'image', enabled: true, locked: false },
+    { id: 2, sourceName: 'Overlay', kind: 'image', enabled: true, locked: true },
+    { id: 3, sourceName: 'Alert Box', kind: 'browser', enabled: true, locked: false },
+  ],
+  'Gaming Scene': [
+    { id: 10, sourceName: 'Game Capture', kind: 'window_capture', enabled: true, locked: false },
+    { id: 11, sourceName: 'Facecam', kind: 'video_capture_device', enabled: true, locked: false },
+    { id: 12, sourceName: 'Chat Overlay', kind: 'browser', enabled: false, locked: false },
+  ],
+  'Just Chatting': [
+    { id: 20, sourceName: 'Camera', kind: 'video_capture_device', enabled: true, locked: false },
+    { id: 21, sourceName: 'Alerts', kind: 'browser', enabled: true, locked: true },
+  ],
+  'BRB Be Right Back': [
+    { id: 30, sourceName: 'BRB Image', kind: 'image', enabled: true, locked: false },
+  ],
+};
+const SIM_AUDIO = [
+  { name: 'Desktop Audio', kind: 'wasapi_output_capture', volume: 0.8, muted: false, monitor: 'monitor_only' },
+  { name: 'Mic / Aux', kind: 'wasapi_input_capture', volume: 0.6, muted: false, monitor: 'monitor_and_output' },
+  { name: 'System Alerts', kind: 'wasapi_output_capture', volume: 0.4, muted: true, monitor: 'off' },
+];
+class SimulatorAdapter extends PlatformAdapter {
+  constructor() {
+    super('simulator', 'Simulator', { sceneItems: true, audio: true, streamInfo: true });
+    this.sceneItems = {};
+    this.currentScene = SIM_SCENES[0];
+    this.streamInfo = { title: 'Evening stream', category: 'Just Chatting', subcategory: 'Casual · Chill' };
+    this.meterInterval = null;
+    this.onMeter = null;
+  }
+  async connect() {
+    await new Promise((r) => setTimeout(r, 600));
+    this.connected = true;
+    this.currentScene = SIM_SCENES[0];
+    this.sceneItems = {};
+    for (const scene of SIM_SCENES) {
+      this.sceneItems[scene] = (SIM_SOURCES_BY_SCENE[scene] || []).map((s) => ({ ...s }));
+    }
+    return { scenes: SIM_SCENES, currentScene: this.currentScene };
+  }
+  async disconnect() {
+    this.connected = false;
+    this.stopMetering();
+    this.onMeter = null;
+  }
+  async getScenes() {
+    this._check();
+    return { scenes: SIM_SCENES, currentScene: this.currentScene };
+  }
+  async setCurrentScene(sceneName) {
+    this._check();
+    if (!SIM_SCENES.includes(sceneName)) throw new Error(`Unknown scene: ${sceneName}`);
+    this.currentScene = sceneName;
+    if (!this.sceneItems[sceneName]) this.sceneItems[sceneName] = (SIM_SOURCES_BY_SCENE[sceneName] || []).map((s) => ({ ...s }));
+    return this.currentScene;
+  }
+  async getSceneItems(sceneName = this.currentScene) {
+    this._check();
+    return (this.sceneItems[sceneName] || []).map((it) => ({
+      sceneItemId: it.id, sourceName: it.sourceName, kind: it.kind,
+      sceneItemEnabled: it.enabled, sceneItemLocked: it.locked,
+      sceneItemTransform: {
+        positionX: it.x ?? 960, positionY: it.y ?? 540,
+        scaleX: it.scaleX ?? 100, scaleY: it.scaleY ?? 100, rotation: it.rotation ?? 0,
+      },
+    }));
+  }
+  async setSceneItemEnabled(sceneName, sceneItemId, enabled) {
+    this._check();
+    const it = this._findItem(sceneName, sceneItemId);
+    it.enabled = enabled;
+    return { sceneItemId, sceneItemEnabled: enabled };
+  }
+  async setSceneItemLocked(sceneName, sceneItemId, locked) {
+    this._check();
+    const it = this._findItem(sceneName, sceneItemId);
+    it.locked = locked;
+    return { sceneItemId, sceneItemLocked: locked };
+  }
+  async setSceneItemTransform(sceneName, sceneItemId, transform) {
+    this._check();
+    const it = this._findItem(sceneName, sceneItemId);
+    if (transform.positionX !== undefined) it.x = transform.positionX;
+    if (transform.positionY !== undefined) it.y = transform.positionY;
+    if (transform.scaleX !== undefined) it.scaleX = transform.scaleX;
+    if (transform.scaleY !== undefined) it.scaleY = transform.scaleY;
+    if (transform.rotation !== undefined) it.rotation = transform.rotation;
+    return { sceneItemId, sceneItemTransform: { positionX: it.x, positionY: it.y, scaleX: it.scaleX, scaleY: it.scaleY, rotation: it.rotation } };
+  }
+  async getAudioSources() {
+    this._check();
+    return SIM_AUDIO.map((s) => ({ ...s }));
+  }
+  async setVolume(sourceName, volume) {
+    this._check();
+    const src = SIM_AUDIO.find((s) => s.name === sourceName);
+    if (!src) throw new Error(`Unknown audio source: ${sourceName}`);
+    src.volume = Math.max(0, Math.min(2, volume));
+    return { sourceName, volume: src.volume };
+  }
+  async setMute(sourceName, muted) {
+    this._check();
+    const src = SIM_AUDIO.find((s) => s.name === sourceName);
+    if (!src) throw new Error(`Unknown audio source: ${sourceName}`);
+    src.muted = !!muted;
+    return { sourceName, muted: src.muted };
+  }
+  async setMonitor(sourceName, monitorType) {
+    this._check();
+    const src = SIM_AUDIO.find((s) => s.name === sourceName);
+    if (!src) throw new Error(`Unknown audio source: ${sourceName}`);
+    src.monitor = monitorType;
+    return { sourceName, monitor: src.monitor };
+  }
+  startMetering(cb) {
+    this.onMeter = cb;
+    if (this.meterInterval) clearInterval(this.meterInterval);
+    this.meterInterval = setInterval(() => {
+      if (!this.onMeter) return;
+      const peaks = {};
+      for (const s of SIM_AUDIO) peaks[s.name] = s.muted ? 0 : Math.random();
+      this.onMeter(peaks);
+    }, 150);
+  }
+  stopMetering() {
+    if (this.meterInterval) { clearInterval(this.meterInterval); this.meterInterval = null; }
+    this.onMeter = null;
+  }
+  async getStreamInfo() { this._check(); return { ...this.streamInfo }; }
+  async updateStreamInfo(info) {
+    this._check();
+    this.streamInfo = { ...this.streamInfo, ...info };
+    return { ...this.streamInfo };
+  }
+  _check() { if (!this.connected) throw new Error('Simulator not connected'); }
+  _findItem(sceneName, sceneItemId) {
+    const it = (this.sceneItems[sceneName] || []).find((i) => i.id === sceneItemId);
+    if (!it) throw new Error(`Scene item ${sceneItemId} not found in ${sceneName}`);
+    return it;
+  }
+}
+registerAdapter(new SimulatorAdapter());
+
+/**
+ * OBSAdapter — native obs-websocket client (no external library).
+ */
+class OBSAdapter extends PlatformAdapter {
+  constructor() {
+    super('obs', 'OBS Studio', { sceneItems: true, audio: true, streamInfo: false });
+    this.client = null;
+    this.url = 'ws://localhost:4455';
+    this.password = '';
+    this.meterInterval = null;
+    this.onMeter = null;
+  }
+  async connect({ url, password } = {}) {
+    if (url) this.url = url;
+    if (password !== undefined) this.password = password;
+    this._disconnect();
+    this.client = new ObsWsClient(this.url);
+    await this.client.connect(this.password);
+    this.connected = true;
+    this.error = null;
+    this.startMetering();
+    return this;
+  }
+  async disconnect() {
+    this.stopMetering();
+    if (this.client) { this.client.disconnect(); this.client = null; }
+    this.connected = false;
+    this.error = null;
+  }
+  _disconnect() {
+    this.stopMetering();
+    if (this.client) { try { this.client.disconnect(); } catch (_) { /* ignore */ } this.client = null; }
+  }
+  _check() { if (!this.connected || !this.client) throw new Error('OBS WebSocket not connected'); }
+  async getScenes() {
+    this._check();
+    const res = await this.client.call('GetSceneList');
+    return {
+      scenes: (res.scenes || []).map((s) => s.sceneName),
+      currentScene: res.currentProgramSceneName,
+    };
+  }
+  async getSceneItems(sceneName) {
+    this._check();
+    const res = await this.client.call('GetSceneItemList', { sceneName });
+    return (res.sceneItems || []).map((it) => ({
+      sceneItemId: it.sceneItemId, sourceName: it.sourceName,
+      sceneItemEnabled: it.sceneItemEnabled, sceneItemLocked: it.sceneItemLocked,
+      sceneItemTransform: it.sceneItemTransform || { positionX: 0, positionY: 0, scaleX: 100, scaleY: 100, rotation: 0 },
+    }));
+  }
+  async setSceneItemEnabled(sceneName, sceneItemId, enabled) {
+    this._check();
+    await this.client.call('SetSceneItemEnabled', { sceneName, sceneItemId, sceneItemEnabled: !!enabled });
+    return { sceneItemId, sceneItemEnabled: !!enabled };
+  }
+  async setSceneItemLocked(sceneName, sceneItemId, locked) {
+    this._check();
+    await this.client.call('SetSceneItemLocked', { sceneName, sceneItemId, sceneItemLocked: !!locked });
+    return { sceneItemId, sceneItemLocked: !!locked };
+  }
+  async setSceneItemTransform(sceneName, sceneItemId, transform) {
+    this._check();
+    await this.client.call('SetSceneItemTransform', {
+      sceneName, sceneItemId,
+      sceneItemTransform: { positionX: transform.positionX, positionY: transform.positionY, scaleX: transform.scaleX, scaleY: transform.scaleY, rotation: transform.rotation },
+    });
+    return { sceneItemId, sceneItemTransform: transform };
+  }
+  async getAudioSources() {
+    this._check();
+    let inputs = [];
+    try {
+      const res = await this.client.call('GetInputList');
+      inputs = res.inputs || [];
+    } catch (_) { /* GetInputList is protocol 5+; ignore on older versions */ }
+    const audioKinds = new Set([
+      'wasapi_input_capture', 'wasapi_output_capture',
+      'pulse_input_capture', 'pulse_output_capture',
+      'alsa_input_capture', 'alsa_output_capture',
+      'coreaudio_input_capture', 'coreaudio_output_capture',
+      'jack_input_capture', 'jack_output_capture',
+    ]);
+    return inputs
+      .filter((i) => audioKinds.has(i.inputKind) || audioKinds.has(i.unversionedInputKind))
+      .map((i) => ({ name: i.inputName, kind: i.inputKind, volume: 1, muted: false, monitor: 'off' }));
+  }
+  async _readInputState(inputName) {
+    const res = await this.client.call('GetInputVolumeMute', { inputName });
+    return res.inputVolumeMute || {};
+  }
+  async setVolume(sourceName, volume) {
+    this._check();
+    const v = Math.max(0, Math.min(2, volume));
+    await this.client.call('SetInputVolume', { inputName: sourceName, inputVolumeMute: { volume: v } });
+    return { sourceName, volume: v };
+  }
+  async setMute(sourceName, muted) {
+    this._check();
+    await this.client.call('SetInputMute', { inputName: sourceName, inputVolumeMute: { muted: !!muted } });
+    return { sourceName, muted: !!muted };
+  }
+  async setMonitor(sourceName, monitorType) {
+    this._check();
+    await this.client.call('SetInputMonitorType', { inputName: sourceName, monitorType });
+    return { sourceName, monitor: monitorType };
+  }
+  startMetering(cb) {
+    this.stopMetering();
+    this.onMeter = cb;
+    if (!this.client || !this.connected) return;
+    this.meterInterval = setInterval(async () => {
+      try {
+        const sources = await this.getAudioSources();
+        const peaks = {};
+        for (const s of sources) {
+          const state = await this._readInputState(s.name).catch(() => ({}));
+          peaks[s.name] = state.muted ? 0 : (state.volume ?? 0);
+        }
+        this.onMeter?.(peaks);
+      } catch (_) { /* ignore poll errors */ }
+    }, 300);
+  }
+  stopMetering() {
+    if (this.meterInterval) { clearInterval(this.meterInterval); this.meterInterval = null; }
+    this.onMeter = null;
+  }
+  async getStreamInfo() { return { title: '', category: '', subcategory: '', note: 'Use Twitch/YouTube adapters for stream info.' }; }
+  async updateStreamInfo() { throw new Error('OBS does not support stream title/category updates.'); }
+}
+registerAdapter(new OBSAdapter());
+
+const TWITCH_API = 'https://api.twitch.tv/helix';
+
+/**
+ * TwitchAdapter — Twitch Helix API.
+ * Requires a user OAuth access token with the `user:edit:broadcast` scope
+ * plus a Client ID from dev.twitch.tv.
+ * Updates: stream title + game (category). Twitch has no public sub-category
+ * API, so sub-category is kept locally on the control panel.
+ */
+class TwitchAdapter extends PlatformAdapter {
+  constructor() {
+    super('twitch', 'Twitch', { sceneItems: false, audio: false, streamInfo: true });
+    this.clientId = '';
+    this.accessToken = '';
+    this.broadcasterId = null;
+    this.localSubcategory = '';
+  }
+  async connect({ clientId, accessToken } = {}) {
+    if (clientId) this.clientId = clientId;
+    if (accessToken) this.accessToken = accessToken;
+    if (!this.clientId || !this.accessToken) throw new Error('Twitch Client ID and access token are required');
+    this.broadcasterId = await this._getBroadcasterId();
+    this.connected = true;
+    this.error = null;
+    return this;
+  }
+  async disconnect() { this.connected = false; this.error = null; }
+  _headers() { return { 'Client-ID': this.clientId, Authorization: `Bearer ${this.accessToken}` }; }
+  async _getBroadcasterId() {
+    const res = await fetch(`${TWITCH_API}/users`, { headers: this._headers() });
+    if (!res.ok) throw new Error(`Twitch users lookup failed (${res.status})`);
+    const data = await res.json();
+    if (!data.data || data.data.length === 0) throw new Error('No Twitch user found for this token');
+    return data.data[0].id;
+  }
+  async _request(path, opts = {}) {
+    const res = await fetch(`${TWITCH_API}${path}`, { headers: { ...this._headers(), ...(opts.headers || {}) }, ...opts });
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new Error(`Twitch API error (${res.status}): ${text}`);
+    }
+    return res.json();
+  }
+  async getStreamInfo() {
+    this._check();
+    const data = await this._request(`/channels?broadcaster_id=${this.broadcasterId}`);
+    const channel = data.data?.[0];
+    let categoryName = channel?.game_name || '';
+    let categoryId = channel?.game_id || '';
+    if (categoryId && !categoryName) {
+      try {
+        const cat = await this._request(`/games?id=${categoryId}`);
+        categoryName = cat.data?.[0]?.name || categoryId;
+      } catch (_) { /* keep id */ }
+    }
+    return { title: channel?.title || '', category: categoryName, categoryId, subcategory: this.localSubcategory };
+  }
+  async updateStreamInfo(info) {
+    this._check();
+    const body = { broadcaster_id: this.broadcasterId };
+    let changed = false;
+    if (info.title !== undefined) { body.title = info.title; changed = true; }
+    if (info.categoryId) { body.game_id = info.categoryId; changed = true; }
+    if (info.subcategory !== undefined) this.localSubcategory = info.subcategory;
+    if (!changed && info.subcategory === undefined) return { ...await this.getStreamInfo() };
+    if (changed) {
+      await this._request('/channels', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    }
+    return { ...await this.getStreamInfo() };
+  }
+  async searchCategories(query) {
+    this._check();
+    if (!query) return [];
+    const data = await this._request(`/search/categories?query=${encodeURIComponent(query)}&limit=10`);
+    return (data.data || []).map((c) => ({
+      id: c.id, name: c.name,
+      boxArt: c.box_art_url.replace('{width}', '144').replace('{height}', '144'),
+    }));
+  }
+  _check() { if (!this.connected) throw new Error('Twitch not connected'); }
+}
+registerAdapter(new TwitchAdapter());
+
+const YT_API = 'https://www.googleapis.com/youtube/v3';
+
+/**
+ * YouTubeAdapter — YouTube Data API v3.
+ * Requires a user OAuth access token with `youtube.force-ssl` scope.
+ * Updates: live broadcast title + category id. Sub-category is kept locally.
+ */
+class YouTubeAdapter extends PlatformAdapter {
+  constructor() {
+    super('youtube', 'YouTube', { sceneItems: false, audio: false, streamInfo: true });
+    this.accessToken = '';
+    this.broadcastId = null;
+    this.localSubcategory = '';
+    this.categories = [];
+  }
+  async connect({ accessToken } = {}) {
+    if (accessToken) this.accessToken = accessToken;
+    if (!this.accessToken) throw new Error('YouTube access token is required');
+    await this._selectActiveBroadcast();
+    this.connected = true;
+    this.error = null;
+    return this;
+  }
+  async disconnect() { this.connected = false; this.error = null; }
+  _headers(extra = {}) { return { Authorization: `Bearer ${this.accessToken}`, ...extra }; }
+  async _request(path, opts = {}) {
+    const res = await fetch(`${YT_API}${path}`, { headers: this._headers(opts.headers), ...opts });
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new Error(`YouTube API error (${res.status}): ${text}`);
+    }
+    if (res.status === 204) return null;
+    return res.json();
+  }
+  async _selectActiveBroadcast() {
+    const data = await this._request('/liveBroadcasts?part=snippet,status&mine=true&maxResults=50');
+    const items = data.items || [];
+    const live = items.find((b) => b.status?.lifeCycleStatus === 'live' || b.status?.lifeCycleStatus === 'created');
+    this.broadcastId = live ? live.id : null;
+    if (live) this.categories = await this._loadCategories();
+    return this.broadcastId;
+  }
+  async _loadCategories(regionCode = 'US') {
+    const data = await this._request(`/videoCategories?part=snippet&regionCode=${regionCode}`);
+    return (data.items || []).map((c) => ({ id: c.id, title: c.snippet.title }));
+  }
+  async getStreamInfo() {
+    this._check();
+    if (!this.broadcastId) await this._selectActiveBroadcast();
+    if (!this.broadcastId) {
+      return { title: '', category: '', subcategory: this.localSubcategory, note: 'No active live broadcast found.' };
+    }
+    const data = await this._request(`/liveBroadcasts?id=${this.broadcastId}&part=snippet`);
+    const snippet = data.items?.[0]?.snippet || {};
+    let category = '';
+    const cat = this.categories.find((c) => c.id === snippet.categoryId);
+    if (cat) category = cat.title;
+    return { title: snippet.title || '', category, categoryId: snippet.categoryId || '', subcategory: this.localSubcategory };
+  }
+  async updateStreamInfo(info) {
+    this._check();
+    if (!this.broadcastId) await this._selectActiveBroadcast();
+    if (!this.broadcastId) throw new Error('No active YouTube live broadcast to update');
+    const snippet = {};
+    let changed = false;
+    if (info.title !== undefined) { snippet.title = info.title; changed = true; }
+    if (info.categoryId) { snippet.categoryId = info.categoryId; changed = true; }
+    if (info.subcategory !== undefined) this.localSubcategory = info.subcategory;
+    if (!changed && info.subcategory === undefined) return { ...await this.getStreamInfo() };
+    if (changed) {
+      await this._request(`/liveBroadcasts?part=snippet`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: this.broadcastId, snippet }),
+      });
+    }
+    return { ...await this.getStreamInfo() };
+  }
+  async searchCategories(query) {
+    this._check();
+    if (!this.categories.length) this.categories = await this._loadCategories();
+    const q = query.toLowerCase();
+    return this.categories.filter((c) => c.title.toLowerCase().includes(q)).slice(0, 10);
+  }
+  _check() { if (!this.connected) throw new Error('YouTube not connected'); }
+}
+registerAdapter(new YouTubeAdapter());
+
+/* ============================ Features ============================ */
+class SceneItemsFeature {
+  constructor(app) {
+    this.app = app;
+    this.store = new Store({ scenes: [], currentScene: null, items: [] });
+    this.sceneSelect = UI.$('#scene-select');
+    this.sceneList = UI.$('#scene-list');
+    this.sceneEmpty = UI.$('#scene-empty');
+    this.refreshBtn = UI.$('#refresh-scenes');
+    this.sceneSelect.addEventListener('change', (e) => this.onSceneChange(e.target.value));
+    this.refreshBtn.addEventListener('click', () => this.refresh());
+  }
+  async refresh() {
+    const adapter = this.app.activeAdapter;
+    if (!adapter || !adapter.supportsSceneItems) return;
+    try {
+      const { scenes, currentScene } = await adapter.getScenes();
+      this.store.set({ scenes, currentScene });
+      this.renderSceneSelect(scenes, currentScene);
+      if (currentScene) await this.loadSceneItems(currentScene);
+    } catch (e) { UI.err(`Failed to load scenes: ${e.message}`); }
+  }
+  async onSceneChange(sceneName) {
+    if (!sceneName) return;
+    this.store.set({ currentScene: sceneName });
+    this.renderSceneSelect(this.store.get('scenes'), sceneName);
+    await this.loadSceneItems(sceneName);
+  }
+  async loadSceneItems(sceneName) {
+    this.sceneList.hidden = true;
+    this.sceneEmpty.hidden = false;
+    this.sceneEmpty.textContent = 'Loading items…';
+    try {
+      const items = await this.app.activeAdapter.getSceneItems(sceneName);
+      this.store.set({ items });
+      this.renderItems(items, sceneName);
+    } catch (e) { this.sceneEmpty.textContent = `Failed to load items: ${e.message}`; }
+  }
+  renderSceneSelect(scenes, currentScene) {
+    this.sceneSelect.innerHTML = '';
+    for (const s of scenes) {
+      const o = document.createElement('option');
+      o.value = s; o.textContent = s; o.selected = s === currentScene;
+      this.sceneSelect.appendChild(o);
+    }
+  }
+
+  renderItems(items, sceneName) {
+    this.sceneList.innerHTML = '';
+    this.sceneList.hidden = false;
+    this.sceneEmpty.hidden = true;
+    if (!items || items.length === 0) {
+      this.sceneList.hidden = true;
+      this.sceneEmpty.hidden = false;
+      this.sceneEmpty.textContent = 'No items in this scene.';
+      return;
+    }
+    for (const it of items) {
+      const row = document.createElement('div');
+      row.className = `scene-item${it.sceneItemLocked ? ' locked' : ''}${!it.sceneItemEnabled ? ' disabled' : ''}`;
+      row.dataset.itemId = it.sceneItemId;
+      const enabled = it.sceneItemEnabled;
+      const locked = it.sceneItemLocked;
+      row.innerHTML = `
+        <div class="item-icon" title="${UI.escapeHtml(it.sourceName)}">${sceneItemIcon(it.kind || '')}</div>
+        <div class="item-name">
+          <div class="name">${UI.escapeHtml(it.sourceName)}</div>
+          <small>${it.kind || 'source'} • id ${it.sceneItemId}</small>
+        </div>
+        <div class="item-visual">
+          <button class="toggle-btn ${enabled ? 'on' : ''}" data-action="toggle-visibility" title="${enabled ? 'Hide' : 'Show'} item">
+            ${enabled ? '👁️' : '🙈'}
+          </button>
+          <button class="toggle-btn ${locked ? 'lock' : ''}" data-action="toggle-lock" title="${locked ? 'Unlock' : 'Lock'} item">
+            ${locked ? '🔓' : '🔒'}
+          </button>
+        </div>
+        <div class="item-transform">
+          <div class="t-field"><label>X</label><input type="number" data-field="positionX" value="${it.sceneItemTransform?.positionX ?? 0}"></div>
+          <div class="t-field"><label>Y</label><input type="number" data-field="positionY" value="${it.sceneItemTransform?.positionY ?? 0}"></div>
+          <div class="t-field"><label>Scale</label><input type="number" data-field="scale" value="${Math.round(((it.sceneItemTransform?.scaleX ?? 100) + (it.sceneItemTransform?.scaleY ?? 100)) / 2)}"></div>
+          <div class="t-field"><label>Rot</label><input type="number" data-field="rotation" value="${it.sceneItemTransform?.rotation ?? 0}"></div>
+          <button class="btn small" data-action="apply-transform" style="margin-top:22px;padding:6px 8px;font-size:11px;">Apply</button>
+        </div>
+      `;
+      const visBtn = row.querySelector('[data-action="toggle-visibility"]');
+      visBtn.addEventListener('click', async () => {
+        const next = !enabled;
+        try {
+          await this.app.activeAdapter.setSceneItemEnabled(sceneName, it.sceneItemId, next);
+          visBtn.className = `toggle-btn ${next ? 'on' : ''}`;
+          visBtn.textContent = next ? '👁️' : '🙈';
+          visBtn.title = next ? 'Hide' : 'Show';
+          this.store.set({ items: this.store.get('items').map((i) => i.sceneItemId === it.sceneItemId ? { ...i, sceneItemEnabled: next } : i) });
+        } catch (e) { UI.err(`Visibility update failed: ${e.message}`); }
+      });
+      const lockBtn = row.querySelector('[data-action="toggle-lock"]');
+      lockBtn.addEventListener('click', async () => {
+        const next = !locked;
+        try {
+          await this.app.activeAdapter.setSceneItemLocked(sceneName, it.sceneItemId, next);
+          lockBtn.className = `toggle-btn ${next ? 'lock' : ''}`;
+          lockBtn.textContent = next ? '🔓' : '🔒';
+          lockBtn.title = next ? 'Unlock' : 'Lock';
+          row.className = `scene-item${next ? ' locked' : ''}${!enabled ? ' disabled' : ''}`;
+          this.store.set({ items: this.store.get('items').map((i) => i.sceneItemId === it.sceneItemId ? { ...i, sceneItemLocked: next } : i) });
+        } catch (e) { UI.err(`Lock update failed: ${e.message}`); }
+      });
+      const inputs = row.querySelectorAll('.item-transform input');
+      row.querySelector('[data-action="apply-transform"]').addEventListener('click', async () => {
+        const scaleX = parseFloat(inputs[2].value) || 100;
+        const transform = { positionX: parseFloat(inputs[0].value) || 0, positionY: parseFloat(inputs[1].value) || 0, scaleX, scaleY: scaleX, rotation: parseFloat(inputs[3].value) || 0 };
+        try {
+          await this.app.activeAdapter.setSceneItemTransform(sceneName, it.sceneItemId, transform);
+          UI.ok(`Transform applied to ${it.sourceName}`);
+        } catch (e) { UI.err(`Transform failed: ${e.message}`); }
+      });
+      inputs.forEach((input) => {
+        input.addEventListener('change', async () => {
+          const scaleX = parseFloat(inputs[2].value) || 100;
+          const transform = { positionX: parseFloat(inputs[0].value) || 0, positionY: parseFloat(inputs[1].value) || 0, scaleX, scaleY: scaleX, rotation: parseFloat(inputs[3].value) || 0 };
+          try { await this.app.activeAdapter.setSceneItemTransform(sceneName, it.sceneItemId, transform); } catch (_) { /* ignore live-edit errors */ }
+        });
+        input.disabled = locked;
+      });
+      this.sceneList.appendChild(row);
+    }
+  }
+}
+
+class AudioControlsFeature {
+  constructor(app) {
+    this.app = app;
+    this.store = new Store({ sources: [], peaks: {} });
+    this.grid = UI.$('#audio-grid');
+  }
+  async refresh() {
+    const adapter = this.app.activeAdapter;
+    if (!adapter || !adapter.supportsAudio) return;
+    try {
+      const sources = await adapter.getAudioSources();
+      this.store.set({ sources });
+      this.render(sources);
+      adapter.startMetering((peaks) => { this.store.set({ peaks }); this.applyPeaks(peaks); });
+    } catch (e) { UI.err(`Failed to load audio sources: ${e.message}`); }
+  }
+  stopMetering() {
+    const adapter = this.app.activeAdapter;
+    if (adapter && typeof adapter.stopMetering === 'function') adapter.stopMetering();
+  }
+  applyPeaks(peaks) {
+    for (const [name, level] of Object.entries(peaks)) {
+      const el = UI.$(`.audio-item[data-name="${UI.escapeHtml(name)}"]`);
+      if (!el) continue;
+      const meter = el.querySelector('.meter');
+      const pct = Math.round(Math.min(level, 1) * 100);
+      meter.style.width = `${pct}%`;
+      el.querySelector('.meter-label').textContent = pct === 0 ? '—' : `${pct}%`;
+    }
+  }
+  render(sources) {
+    this.grid.innerHTML = '';
+    if (!sources || sources.length === 0) {
+      this.grid.innerHTML = '<div class="empty" style="grid-column: 1 / -1">No audio sources found.</div>';
+      return;
+    }
+    for (const src of sources) {
+      const item = document.createElement('div');
+      item.className = 'audio-item';
+      item.dataset.name = src.name;
+      const muted = !!src.muted;
+      const volPct = volumeToPercent(src.volume);
+      item.innerHTML = `
+        <div class="name">
+          <div>${UI.escapeHtml(src.name)}</div>
+          <small>${volumeToDb(src.volume)} ${muted ? '· muted' : ''}</small>
+        </div>
+        <div class="meter-wrap" title="${UI.escapeHtml(src.name)} level">
+          <div class="meter" style="width:0%"></div>
+          <div class="meter-label">—</div>
+        </div>
+        <div class="volume-wrap">
+          <input type="range" min="0" max="200" value="${volPct}" data-action="volume">
+          <div class="val">${volPct}%</div>
+        </div>
+        <div class="audio-actions">
+          <button class="toggle-btn ${muted ? 'lock' : ''}" data-action="mute" title="${muted ? 'Unmute' : 'Mute'}">
+            ${muted ? '🔇' : '🔊'}
+          </button>
+          <select data-action="monitor" title="Audio monitoring">
+            <option value="off" ${src.monitor === 'off' ? 'selected' : ''}>Off</option>
+            <option value="monitor_only" ${src.monitor === 'monitor_only' ? 'selected' : ''}>Monitor Only</option>
+            <option value="monitor_and_output" ${src.monitor === 'monitor_and_output' ? 'selected' : ''}>Monitor & Output</option>
+          </select>
+        </div>
+      `;
+      const range = item.querySelector('[data-action="volume"]');
+      const val = item.querySelector('.val');
+      range.addEventListener('input', () => { val.textContent = `${range.value}%`; });
+      range.addEventListener('change', async () => {
+        const volume = percentToVolume(parseFloat(range.value) || 0);
+        try {
+          await this.app.activeAdapter.setVolume(src.name, volume);
+          val.textContent = `${range.value}%`;
+        } catch (e) { UI.err(`Volume update failed: ${e.message}`); }
+      });
+      const muteBtn = item.querySelector('[data-action="mute"]');
+      muteBtn.addEventListener('click', async () => {
+        const next = !muted;
+        try {
+          await this.app.activeAdapter.setMute(src.name, next);
+          muteBtn.className = `toggle-btn ${next ? 'lock' : ''}`;
+          muteBtn.textContent = next ? '🔇' : '🔊';
+          item.querySelector('.name small').textContent = `${volumeToDb(src.volume)} ${next ? '· muted' : ''}`;
+        } catch (e) { UI.err(`Mute update failed: ${e.message}`); }
+      });
+      const monitorSel = item.querySelector('[data-action="monitor"]');
+      monitorSel.addEventListener('change', async () => {
+        try { await this.app.activeAdapter.setMonitor(src.name, monitorSel.value); } catch (e) { UI.err(`Monitor update failed: ${e.message}`); }
+      });
+      this.grid.appendChild(item);
+    }
+  }
+}
+
+class StreamInfoFeature {
+  constructor(app) {
+    this.app = app;
+    this.store = new Store({ title: '', category: '', categoryId: '', subcategory: '', note: '' });
+    this.titleInput = UI.$('#stream-title');
+    this.categoryInput = UI.$('#stream-category');
+    this.subcategoryInput = UI.$('#stream-subcategory');
+    this.searchBtn = UI.$('#search-cats');
+    this.results = UI.$('#category-results');
+    this.updateBtn = UI.$('#update-stream');
+    this.status = UI.$('#stream-info-status');
+    this.searchBtn.addEventListener('click', () => this.searchCategories());
+    this.categoryInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); this.searchCategories(); } });
+    this.updateBtn.addEventListener('click', () => this.updateStreamInfo());
+    this.results.addEventListener('click', (e) => {
+      const chip = e.target.closest('.chip');
+      if (!chip) return;
+      this.categoryInput.value = chip.dataset.name;
+      this.store.set({ category: chip.dataset.name, categoryId: chip.dataset.id });
+      this.results.innerHTML = '';
+    });
+  }
+  async refresh() {
+    const adapter = this.app.activeAdapter;
+    if (!adapter || !adapter.supportsStreamInfo) {
+      this.status.textContent = 'Stream info not supported by this platform.';
+      this.status.className = 'status-note';
+      this.setFormDisabled(true);
+      return;
+    }
+    this.setFormDisabled(true);
+    this.status.textContent = 'Loading stream info…';
+    this.status.className = 'status-note';
+    try {
+      const info = await adapter.getStreamInfo();
+      this.store.set(info);
+      this.titleInput.value = info.title || '';
+      this.categoryInput.value = info.category || '';
+      this.subcategoryInput.value = info.subcategory || '';
+      this.status.textContent = info.note || 'Stream info loaded.';
+      this.status.className = 'status-note';
+      this.setFormDisabled(false);
+    } catch (e) {
+      this.status.textContent = `Failed to load: ${e.message}`;
+      this.status.className = 'status-note err';
+      this.setFormDisabled(false);
+    }
+  }
+  setFormDisabled(disabled) {
+    this.titleInput.disabled = disabled;
+    this.categoryInput.disabled = disabled;
+    this.subcategoryInput.disabled = disabled;
+    this.searchBtn.disabled = disabled;
+    this.updateBtn.disabled = disabled;
+  }
+  async searchCategories() {
+    const adapter = this.app.activeAdapter;
+    if (!adapter || !adapter.supportsStreamInfo) return;
+    const query = this.categoryInput.value.trim();
+    if (!query) return;
+    this.searchBtn.disabled = true;
+    this.searchBtn.textContent = 'Searching…';
+    this.results.innerHTML = '';
+    try {
+      const cats = await adapter.searchCategories(query);
+      this.results.innerHTML = '';
+      for (const c of cats) {
+        const chip = document.createElement('div');
+        chip.className = 'chip';
+        chip.dataset.id = c.id;
+        chip.dataset.name = c.name;
+        chip.title = c.name;
+        chip.innerHTML = `${UI.escapeHtml(c.name)} <span class="remove" aria-label="Remove">×</span>`;
+        chip.querySelector('.remove').addEventListener('click', (ev) => { ev.stopPropagation(); });
+        this.results.appendChild(chip);
+      }
+      if (cats.length === 0) this.results.innerHTML = '<div style="color:var(--text-muted); font-size:12px">No categories found.</div>';
+    } catch (e) { UI.err(`Category search failed: ${e.message}`); }
+    finally { this.searchBtn.disabled = false; this.searchBtn.textContent = 'Search'; }
+  }
+  async updateStreamInfo() {
+    const adapter = this.app.activeAdapter;
+    if (!adapter || !adapter.supportsStreamInfo) return;
+    const info = { title: this.titleInput.value.trim(), category: this.categoryInput.value.trim(), categoryId: this.store.get('categoryId') || '', subcategory: this.subcategoryInput.value.trim() };
+    this.updateBtn.disabled = true;
+    this.updateBtn.textContent = 'Updating…';
+    this.status.textContent = 'Updating stream info…';
+    this.status.className = 'status-note';
+    try {
+      const result = await adapter.updateStreamInfo(info);
+      this.store.set(result);
+      this.status.textContent = 'Stream info updated successfully.';
+      this.status.className = 'status-note ok';
+      UI.ok('Stream info updated');
+    } catch (e) {
+      this.status.textContent = `Update failed: ${e.message}`;
+      this.status.className = 'status-note err';
+      UI.err(`Stream info update failed: ${e.message}`);
+    } finally {
+      this.updateBtn.disabled = false;
+      this.updateBtn.textContent = 'Update stream info';
+    }
+  }
+}
+
+/* ============================ App wiring ============================ */
+const navItems = UI.$$('.platform-nav .nav-item');
+const connectBtn = UI.$('#connect-btn');
+const refreshBtn = UI.$('#refresh-btn');
+const simModeBtn = UI.$('#sim-mode-btn');
+const statusDot = UI.$('#status-dot');
+const statusText = UI.$('#status-text');
+const pageTitle = UI.$('#page-title');
+const sceneSection = UI.$('#scene-section');
+const audioSection = UI.$('#audio-section');
+const streamSection = UI.$('#stream-section');
+
+const sceneFeature = new SceneItemsFeature(null);
+const audioFeature = new AudioControlsFeature(null);
+const streamFeature = new StreamInfoFeature(null);
+
+let activePlatform = 'simulator';
+let activeAdapter = null;
+let connected = false;
+
+const app = {
+  get activeAdapter() { return activeAdapter; },
+  get activePlatform() { return activePlatform; },
+  sceneItems: sceneFeature,
+  audio: audioFeature,
+  streamInfo: streamFeature,
+};
+sceneFeature.app = app;
+audioFeature.app = app;
+streamFeature.app = app;
+window.app = app;
+
+function setPlatform(platformId) {
+  activePlatform = platformId;
+  activeAdapter = getAdapter(platformId);
+  navItems.forEach((el) => el.classList.toggle('active', el.dataset.platform === platformId));
+  pageTitle.textContent = `${activeAdapter.name} Controls`;
+  sceneSection.style.display = activeAdapter.supportsSceneItems ? '' : 'none';
+  audioSection.style.display = activeAdapter.supportsAudio ? '' : 'none';
+  streamSection.style.display = activeAdapter.supportsStreamInfo ? '' : 'none';
+  UI.$('#connect-btn').textContent = activePlatform === 'simulator' ? 'Enter Simulator' : 'Connect';
+  setStatus('disconnected');
+  sceneFeature.store.set({ scenes: [], currentScene: null, items: [] });
+  sceneFeature.sceneList.innerHTML = '';
+  sceneFeature.sceneEmpty.hidden = false;
+  sceneFeature.sceneEmpty.textContent = 'Connect to see scenes.';
+  audioFeature.grid.innerHTML = '';
+  streamFeature.status.textContent = '';
+}
+
+function setStatus(state) {
+  connected = state === 'connected';
+  statusDot.classList.toggle('connected', connected);
+  statusText.textContent = connected ? 'Connected' : 'Disconnected';
+  connectBtn.textContent = connected ? 'Disconnect' : (activePlatform === 'simulator' ? 'Enter Simulator' : 'Connect');
+  connectBtn.classList.toggle('btn-primary', !connected);
+}
+
+connectBtn.addEventListener('click', async () => {
+  if (connected) {
+    await disconnect();
+    return;
+  }
+  connectBtn.disabled = true;
+  try {
+    if (!activeAdapter) activeAdapter = getAdapter(activePlatform);
+    await activeAdapter.connect({
+      url: UI.$('#obs-url').value,
+      password: UI.$('#obs-pw').value,
+      clientId: UI.$('#twitch-client-id').value,
+      accessToken: UI.$('#twitch-token').value,
+      youtubeToken: UI.$('#youtube-token').value,
+    });
+    connected = true;
+    setStatus('connected');
+    UI.ok(`Connected to ${activeAdapter.name}`);
+    await refreshAll();
+  } catch (e) {
+    UI.err(`Connection failed: ${e.message}`);
+    setStatus('disconnected');
+  } finally {
+    connectBtn.disabled = false;
+  }
+});
+
+async function disconnect() {
+  try { await activeAdapter.disconnect(); } catch (_) { /* ignore */ }
+  connected = false;
+  // Keep the adapter so the user can reconnect to the same platform without picking it again.
+  setStatus('disconnected');
+  audioFeature.stopMetering();
+}
+
+async function refreshAll() {
+  if (!connected || !activeAdapter) return;
+  refreshBtn.disabled = true;
+  try {
+    await Promise.all([sceneFeature.refresh(), audioFeature.refresh(), streamFeature.refresh()]);
+  } catch (e) { UI.err(`Refresh failed: ${e.message}`); }
+  finally { refreshBtn.disabled = false; }
+}
+
+refreshBtn.addEventListener('click', refreshAll);
+
+simModeBtn.addEventListener('click', () => {
+  simModeBtn.classList.toggle('active');
+  const simOn = simModeBtn.classList.contains('active');
+  simModeBtn.textContent = simOn ? 'Sim: On' : 'Sim: Off';
+  if (simOn) setPlatform('simulator');
+});
+
+navItems.forEach((el) => {
+  el.addEventListener('click', () => {
+    if (connected) { UI.err('Disconnect before switching platforms.'); return; }
+    setPlatform(el.dataset.platform);
+  });
+});
+
+setPlatform('simulator');
+UI.init();
+</script>
+</body>
+</html>
